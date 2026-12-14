@@ -1,0 +1,343 @@
+"""Unit tests for the naive matching transform, on tiny hand-built silver DataFrames.
+
+The inputs are built directly in their silver shape (not from bronze rows), with only the
+columns ``match_rules`` reads. The defaults form ONE event that matches ONE rule; each test
+changes one thing and checks whether the match survives.
+"""
+
+from datetime import UTC, date, datetime, timedelta
+
+import pytest
+
+from netusage.transforms.matching import MATCH_COLUMNS, match_rules
+
+# Timezone-aware datetimes: createDataFrame would read naive ones in the machine's local zone.
+JAN_1 = datetime(2025, 1, 1, tzinfo=UTC)
+JAN_2 = datetime(2025, 1, 2, tzinfo=UTC)
+NOON = datetime(2025, 1, 1, 12, tzinfo=UTC)
+ONE_MICROSECOND = timedelta(microseconds=1)  # TimestampType's precision
+
+# 10.0.0.0/24 as integers (ip_to_long), and 10.0.0.5 inside it.
+RANGE_START = 167772160  # 10.0.0.0
+RANGE_END = 167772415  # 10.0.0.255
+IP = 167772165  # 10.0.0.5
+
+ALICE = "alice@corp.example"
+GROUP = "vpn-web"
+DOMAIN = "corp.example"
+
+EVENTS = (
+    "event_id string, event_ts timestamp, event_date date, user_email string, "
+    "destination_ip long, destination_port int, protocol string, "
+    "is_corrupt boolean, is_unknown_user boolean"
+)
+ACCESS = (
+    "rule_sys_id string, app_sys_id string, ad_group_name string, ad_group_domain string, "
+    "protocol string, port_start int, port_end int, state_id string, ip_start long, ip_end long, "
+    "first_seen timestamp, last_seen timestamp, has_resolution boolean, port_spec_valid boolean, "
+    "ip_range_valid boolean, period_valid boolean, is_corrupt boolean"
+)
+MEMBERS = "group_id string, member_id string, is_corrupt boolean, is_orphan boolean"
+USERS = "sys_id string, email string, is_corrupt boolean"
+GROUPS = "group_id string, name string, domain string, is_corrupt boolean"
+
+
+def _event(
+    event_id="e1",
+    ts=NOON,
+    email=ALICE,
+    ip=IP,
+    port=443,
+    protocol="TCP",
+    is_corrupt=False,
+    is_unknown_user=False,
+):
+    """A silver traffic_events row; event_date follows ts (UTC)."""
+    event_date = ts.date() if ts else None
+    return (event_id, ts, event_date, email, ip, port, protocol, is_corrupt, is_unknown_user)
+
+
+def _access(
+    rule_sys_id="r1",
+    app_sys_id="a1",
+    group=GROUP,
+    domain=DOMAIN,
+    protocol="TCP",
+    port_start=440,
+    port_end=450,
+    state_id="s1",
+    ip_start=RANGE_START,
+    ip_end=RANGE_END,
+    first_seen=JAN_1,
+    last_seen=JAN_2,
+    has_resolution=True,
+    port_spec_valid=True,
+    ip_range_valid=True,
+    period_valid=True,
+    is_corrupt=False,
+):
+    """A silver rule_access row: rule r1 grants TCP 440-450 on 10.0.0.0/24 during [JAN_1, JAN_2)."""
+    return (
+        rule_sys_id,
+        app_sys_id,
+        group,
+        domain,
+        protocol,
+        port_start,
+        port_end,
+        state_id,
+        ip_start,
+        ip_end,
+        first_seen,
+        last_seen,
+        has_resolution,
+        port_spec_valid,
+        ip_range_valid,
+        period_valid,
+        is_corrupt,
+    )
+
+
+def _match(spark, events=None, access=None, members=None, users=None, groups=None):
+    """Run match_rules; any input left as None gets its default one-row table."""
+    return match_rules(
+        spark.createDataFrame(events or [_event()], EVENTS),
+        spark.createDataFrame(access or [_access()], ACCESS),
+        spark.createDataFrame(members or [("g1", "u1", False, False)], MEMBERS),
+        spark.createDataFrame(users or [("u1", ALICE, False)], USERS),
+        spark.createDataFrame(groups or [("g1", GROUP, DOMAIN, False)], GROUPS),
+    )
+
+
+def _pairs(df):
+    """Collect as a set of (event_id, rule_sys_id) so row order never matters."""
+    return {(r.event_id, r.rule_sys_id) for r in df.collect()}
+
+
+# --- The default case ------------------------------------------------------------------------
+
+
+def test_match_default_event_matches_default_rule(spark):
+    rows = _match(spark).collect()
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row.event_id, row.rule_sys_id, row.app_sys_id, row.user_sys_id) == (
+        "e1",
+        "r1",
+        "a1",
+        "u1",
+    )
+    assert (row.protocol, row.destination_ip, row.destination_port) == ("TCP", IP, 443)
+    assert row.event_date == date(2025, 1, 1)
+
+
+def test_match_output_schema(spark):
+    result = _match(spark)
+
+    assert result.columns == MATCH_COLUMNS
+    types = dict(result.dtypes)
+    assert types["destination_ip"] == "bigint"
+    assert types["destination_port"] == "int"
+    assert types["event_ts"] == "timestamp"
+
+
+# --- Range edges: ports and IPs are inclusive at both ends -----------------------------------
+
+
+@pytest.mark.parametrize(
+    ("port", "matches"),
+    [(440, True), (450, True), (439, False), (451, False)],
+)
+def test_match_port_range_is_inclusive(spark, port, matches):
+    assert bool(_pairs(_match(spark, events=[_event(port=port)]))) is matches
+
+
+@pytest.mark.parametrize(
+    ("ip", "matches"),
+    [(RANGE_START, True), (RANGE_END, True), (RANGE_START - 1, False), (RANGE_END + 1, False)],
+)
+def test_match_ip_range_is_inclusive(spark, ip, matches):
+    assert bool(_pairs(_match(spark, events=[_event(ip=ip)]))) is matches
+
+
+def test_match_single_ip_range(spark):
+    """A single-IP resource has ip_start = ip_end; only that exact address matches."""
+    access = [_access(ip_start=IP, ip_end=IP)]
+
+    assert _pairs(_match(spark, events=[_event(ip=IP)], access=access)) == {("e1", "r1")}
+    assert _pairs(_match(spark, events=[_event(ip=IP + 1)], access=access)) == set()
+
+
+def test_match_protocol_must_be_equal(spark):
+    assert _pairs(_match(spark, events=[_event(protocol="UDP")])) == set()
+
+
+# --- Resolution period: half-open [first_seen, last_seen) ------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("ts", "matches"),
+    [
+        (JAN_1, True),  # exactly first_seen: included
+        (JAN_1 - ONE_MICROSECOND, False),  # just before the state starts
+        (JAN_2 - ONE_MICROSECOND, True),  # last instant of the state
+        (JAN_2, False),  # exactly last_seen: excluded (it belongs to the next state)
+    ],
+)
+def test_match_period_is_half_open(spark, ts, matches):
+    assert bool(_pairs(_match(spark, events=[_event(ts=ts)]))) is matches
+
+
+def test_match_null_last_seen_means_current(spark):
+    later = datetime(2025, 6, 1, tzinfo=UTC)
+    access = [_access(last_seen=None)]
+
+    assert _pairs(_match(spark, events=[_event(ts=later)], access=access)) == {("e1", "r1")}
+
+
+def test_match_uses_the_state_valid_at_the_event_instant(spark):
+    """The resource moved IPs at JAN_2: s1 had IP, s2 has another address.
+
+    An event to IP before the change matches (through s1); at the change and after, it does
+    not, because s2 does not contain IP. Point-in-time matching, not "any state ever".
+    """
+    other_ip = RANGE_END + 100
+    access = [
+        _access(state_id="s1", ip_start=IP, ip_end=IP, first_seen=JAN_1, last_seen=JAN_2),
+        _access(
+            state_id="s2", ip_start=other_ip, ip_end=other_ip, first_seen=JAN_2, last_seen=None
+        ),
+    ]
+    events = [
+        _event("before", ts=JAN_2 - ONE_MICROSECOND),
+        _event("at_change", ts=JAN_2),
+        _event("new_ip", ts=JAN_2, ip=other_ip),
+    ]
+
+    assert _pairs(_match(spark, events=events, access=access)) == {
+        ("before", "r1"),
+        ("new_ip", "r1"),
+    }
+
+
+# --- One row per (event, rule) ----------------------------------------------------------------
+
+
+def test_match_every_rule_that_could_allow_the_event_counts(spark):
+    """Logs don't say which rule allowed them: two rules covering the event both match."""
+    access = [_access("r1", app_sys_id="a1"), _access("r2", app_sys_id="a2", port_start=1)]
+
+    assert _pairs(_match(spark, access=access)) == {("e1", "r1"), ("e1", "r2")}
+
+
+def test_match_two_ranges_of_one_state_give_one_row(spark):
+    """Overlapping ranges in the same state both contain the IP: deduped to one (event, rule)."""
+    access = [
+        _access(state_id="s1", ip_start=RANGE_START, ip_end=RANGE_END),
+        _access(state_id="s1", ip_start=IP, ip_end=IP),
+    ]
+
+    assert _match(spark, access=access).count() == 1
+
+
+def test_match_duplicate_membership_does_not_multiply_rows(spark):
+    members = [("g1", "u1", False, False), ("g1", "u1", False, False)]
+
+    assert _match(spark, members=members).count() == 1
+
+
+def test_match_several_events_keep_their_own_rows(spark):
+    events = [_event("e1"), _event("e2", port=445), _event("e3", port=9999)]
+
+    assert _pairs(_match(spark, events=events)) == {("e1", "r1"), ("e2", "r1")}
+
+
+# --- Who: the user must be an active member of the rule's group ------------------------------
+
+
+def test_match_user_not_in_the_rules_group(spark):
+    members = [("g_other", "u1", False, False)]
+    groups = [("g1", GROUP, DOMAIN, False), ("g_other", "other-group", DOMAIN, False)]
+
+    assert _pairs(_match(spark, members=members, groups=groups)) == set()
+
+
+def test_match_same_group_name_in_another_domain_does_not_count(spark):
+    """The rule names (vpn-web, corp.example); the user is only in vpn-web of lab.example."""
+    members = [("g_lab", "u1", False, False)]
+    groups = [("g1", GROUP, DOMAIN, False), ("g_lab", GROUP, "lab.example", False)]
+
+    assert _pairs(_match(spark, members=members, groups=groups)) == set()
+
+
+def test_match_inactive_user_is_not_in_silver_users(spark):
+    """Silver users holds active users only, so a disabled user is simply absent: no match."""
+    users = [("u_other", "bob@corp.example", False)]
+
+    assert _pairs(_match(spark, users=users)) == set()
+
+
+def test_match_other_member_of_the_group_does_not_grant_alice(spark):
+    users = [("u1", ALICE, False), ("u2", "bob@corp.example", False)]
+    members = [("g1", "u2", False, False)]  # bob is in the group, alice is not
+
+    assert _pairs(_match(spark, users=users, members=members)) == set()
+
+
+# --- Flagged rows are excluded -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        {"has_resolution": False},
+        {"port_spec_valid": False},
+        {"ip_range_valid": False},
+        {"period_valid": False},
+        {"is_corrupt": True},
+    ],
+)
+def test_match_unusable_rule_access_rows_are_excluded(spark, flag):
+    """Each flag alone excludes the row, even though its values would otherwise match."""
+    assert _pairs(_match(spark, access=[_access(**flag)])) == set()
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        _event(is_corrupt=True),
+        _event(is_unknown_user=True),
+        _event(event_id=None),
+    ],
+)
+def test_match_unusable_events_are_excluded(spark, event):
+    assert _match(spark, events=[event]).count() == 0
+
+
+@pytest.mark.parametrize(
+    "inputs",
+    [
+        {"members": [("g1", "u1", False, True)]},  # orphan membership
+        {"members": [("g1", "u1", True, False)]},  # corrupt membership
+        {"users": [("u1", ALICE, True)]},  # corrupt user
+        {"groups": [("g1", GROUP, DOMAIN, True)]},  # corrupt group
+    ],
+)
+def test_match_flagged_lookup_rows_are_excluded(spark, inputs):
+    assert _pairs(_match(spark, **inputs)) == set()
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        _event(ts=None),
+        _event(ip=None),
+        _event(port=None),
+        _event(protocol=None),
+        _event(email=None),
+    ],
+)
+def test_match_null_event_values_match_nothing_and_do_not_throw(spark, event):
+    """Silver turns unparseable values into null; a comparison with null is never true."""
+    assert _match(spark, events=[event]).count() == 0
