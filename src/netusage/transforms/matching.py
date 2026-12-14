@@ -114,6 +114,13 @@ def match_rules(
     - ``members``: ``group_members`` (user memberships, flagged).
     - ``users``: ``users``, ACTIVE users only. Joining on it drops events from disabled users:
       gold counts active users on both sides of metric 3.
+
+      Known limitation: silver ``users`` is the LATEST snapshot, so "active" means active at
+      the time of the run, not at the time of the event. A user active in January and disabled
+      in March loses their January matches when January is re-run after March (backfill, late
+      events). So re-running a past date can change its result if users changed status in
+      between. Accepted for now (the fix is user status over time, SCD2, parked in
+      docs/later.md); Session 5's "re-runs change nothing" check holds only for unchanged inputs.
     - ``groups``: ``ad_groups``, used to turn a rule's group (name, domain) into a ``group_id``.
 
     Steps, in order:
@@ -140,9 +147,15 @@ def match_rules(
     rule_groups = _usable_rule_access(access).join(group_ids, ["ad_group_name", "ad_group_domain"])
 
     # Step 3. The naive range join. Its only equality is the protocol (2 values: TCP, UDP), so
-    # Spark either hashes on protocol (every event of one protocol in the same partition, paired
-    # with every rule of that protocol) or broadcasts the smaller side and runs a nested loop.
-    # Either way it compares close to events x rule_access rows. This is the slow step.
+    # Spark builds a hash join keyed on protocol, and the ranges are checked pair by pair after it:
+    # - SortMergeJoin (what runs on TINY): both sides are shuffled by protocol, so every event of
+    #   one protocol lands in the same task: 2 tasks do nearly all the work (skew).
+    # - BroadcastHashJoin (if the rule side is small enough): every task gets all the rules, so
+    #   the work is spread evenly and the skew is gone, but each event is still compared with
+    #   every rule of its protocol.
+    # (A BroadcastNestedLoopJoin only appears when there is NO equality at all.) Either way it
+    # compares close to events x rule_access rows / 2. This is the slow step; binning cuts the
+    # number of comparisons.
     candidates = event_users.join(rule_groups, grants_event())
 
     # Step 4. Membership. left_semi keeps the candidate rows that have a match and adds no

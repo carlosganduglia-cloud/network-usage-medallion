@@ -372,3 +372,8 @@ Until that directory exists, decisions are recorded inline here:
 - **Matching excludes flagged rows** (corrupt, unknown user, orphan, invalid port/IP/period,
   no resolution) and matches active users only; it starts with a naive range join kept as the
   reference for the binned version. See §4.
+- **"Active" means active at run time, not at event time** (known limitation). Matching uses
+  the latest `users` snapshot, so a user disabled after an event loses that event's matches
+  when its date is re-run (backfill, late events). Re-running a date is therefore a no-op only
+  if user statuses did not change in between; Session 5's idempotency checks hold for
+  unchanged inputs. The fix is user status over time (SCD2), parked in `docs/later.md`.
