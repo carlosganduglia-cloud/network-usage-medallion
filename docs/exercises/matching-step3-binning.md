@@ -257,12 +257,37 @@ binned count is the first full-year number of matches.
 
 ### Results
 
-| What | One month (Jan 2025) | Full year (2025) |
-|---|---|---|
-| Matches | | |
-| Candidate pairs (join output) | | |
-| Join strategy (after AQE), partitions | | |
-| Total time of `m.count()` | | |
-| Join stage: duration, number of tasks | | |
-| Join stage: task min / median / max | | |
-| Naive time on the same data | 585.6 s | did not finish (~1 h 45 min estimated) |
+Measured on 2026-12-15, GitHub Codespaces (2 cores, 8 GB), SMALL profile, default settings of
+`local_spark` (4 GB driver, broadcasts allowed). January was measured twice: before and after the
+`shuffle_merge` hint on the membership join (step 4 of `match_rules`), added after the full-year
+run ran out of memory (see `docs/optimization-notes.md`). The full year needed a 2 GB driver
+heap on this machine as well (same section); its numbers come from the Spark event log of that
+run, because the UI dies with the JVM.
+
+| What | Jan, before the hint | Jan, with the hint | Full year, with the hint |
+|---|---|---|---|
+| Matches | 79,486 (= naive) | 79,486 (= naive) | 937,049 |
+| Candidate pairs (range-join output) | 88,374 (= naive) | 88,374 | 1,040,883 |
+| Range join (after AQE) | `BroadcastHashJoin [ip_bucket, protocol]`: AQE broadcast the events (77,833 rows, 7.7 MB shuffled) | same | shuffle join: both sides read from the shuffle (919,582 events + 387,992 rule rows); too big for AQE to broadcast |
+| Membership semi-join | `BroadcastHashJoin LeftSemi`, 1,986,735 memberships broadcast (320 MiB) | `SortMergeJoin`: both sides shuffled (memberships 106 MiB) | `SortMergeJoin`: 3,027,618 rows read, 937,049 out |
+| Total time of `m.count()` | **34.1 s** | **54.7 s** | **96.7 s** (2 GB heap); 92.5 s and 145.0 s in two 4 GB runs, see below |
+| Range-join stage | 3.8 s of task time, 2 tasks | 2.9 s, 2 tasks | 36.5 s, 3 tasks: min / median / max 1.9 / 15.3 / 19.3 s |
+| Total task time / slowest stages | 40.4 s: memberships read + dedup 18 s, events read + dedup 13 s | 42.7 s: membership semi-join 11.1 s (sorts 2.08M rows), events 9.1 s, memberships read 7.7 s + shuffle 5.4 s | 142.5 s: range join 36.5 s, events read + dedup 33 s, membership semi-join 15.7 s, memberships 15.4 s; no spill, GC ~1.5 s |
+| Naive time on the same data | 585.6 s | 585.6 s | did not finish (~1 h 45 min estimated) |
+
+**Reading it.**
+- **Binning removed the range join as a cost:** ~571 s of join stage became ~3 s, with exactly the
+  naive matches and candidates.
+- **The hint costs ~20 s of wall time on January** but only ~2 s of task time: the semi-join now
+  waits for two shuffles and sorts 2M rows in 3 tasks, instead of probing a broadcast table that
+  was built in parallel with other work. That is the price of not holding every membership in
+  memory; on the full year, without the hint, the run did not survive.
+- **The bottleneck is now silver**, mostly the 2M memberships, not matching. Session 5 writes
+  silver once to Delta, so this cost moves to the silver job.
+- **Full year: ~97 s instead of ~1 h 45 min (estimated) for the naive join.** The range join is
+  again the largest stage (36.5 s of task time for ~1.1 × 10⁹ comparisons at ~22 ns, as
+  predicted in §4), with mild skew between its 3 tasks (max 19.3 s vs median 15.3 s).
+- **Four full-year runs at the default 4 GB heap gave three different outcomes:** 92.5 s, 145.0 s
+  (Spark UI open in a browser; the JVM was terminated right after the count), and one run
+  terminated mid-query. With a 2 GB heap it completed with memory to spare. Times on a machine
+  this close to its memory limit are noisy; see `docs/optimization-notes.md`.
