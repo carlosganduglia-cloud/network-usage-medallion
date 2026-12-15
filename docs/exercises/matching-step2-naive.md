@@ -14,12 +14,12 @@ file write fail on native Windows without Hadoop's `winutils`.
 | Option | When | Expected total time |
 |---|---|---|
 | **A. One month** (January) | Short time window; enough to see the plan and the skew | about 5 min |
-| **B. Full year** (365 days + 3 late days) | When you can let it run; these are the official "before" numbers | about 10–20 min, **uncertain** |
+| **B. Full year** (365 days + 3 late days) | When you can let it run; these are the official "before" numbers | estimated 10–20 min; **actually did not finish in ~1 h** (see §6) |
 
 Both read the same SMALL landing data. Only the bronze job's date range differs, so A is the same
 experiment with about 1/12 of the events and fewer resolution states.
 
-### Time estimate (not measured yet; replace it with your numbers)
+### Time estimate (made before the run; it turned out wrong, see §6)
 
 Fixed costs:
 - Generator, SMALL profile: about 1 min (measured in an earlier session).
@@ -138,10 +138,12 @@ When done: `spark.stop()`, then `exit()`.
 - If it is a BroadcastHashJoin: the work is spread evenly across tasks (no skew), but the total
   time is still high: every event is still compared with every rule of its protocol.
 
-**Why the skew barely hurts *here*:** with 2 cores, the 2 heavy tasks run in parallel anyway,
-so the wall-clock cost is the **number of comparisons**, not the skew. On a cluster with, say,
-100 cores, 98 would sit idle while 2 do everything. Binning (Step 3) fixes both: fewer
-comparisons, and many more join keys to spread the work.
+**Skew, even on 2 cores** (corrected after the run): the expectation was that with 2 cores the
+2 heavy tasks would run in parallel, so the skew would barely matter. Wrong for this data:
+TCP and UDP are not equal. About 90% of rules and events are TCP, so the TCP task gets ~99% of
+the comparisons; the UDP task finishes quickly and one of the two cores sits idle for the rest
+of the run. On a cluster with, say, 100 cores, 99 would sit idle. Binning (Step 3) fixes both:
+fewer comparisons, and many more join keys to spread the work.
 
 ---
 
@@ -149,14 +151,62 @@ comparisons, and many more join keys to spread the work.
 
 | What | Option A (1 month) | Option B (full year) |
 |---|---|---|
-| Events (`events.count()`) | | |
-| `rule_access` rows | | |
-| Matches | | |
-| Join strategy before AQE / after AQE | | |
-| Total time of `m.count()` | | |
-| Join stage: duration | | |
-| Join stage: task min / median / max | | |
-| Shuffle read of the 2 heavy tasks | | |
+| Bronze `traffic_logs` rows / days | | 1,004,969 / 368 |
+| Silver events (`events.count()`) | | 949,861 |
+| Usable events, TCP / UDP | | 863,484 / 83,943 |
+| `rule_access` rows | | 387,992 (11,416 silver rules: ~34 rows per rule) |
+| Usable `rule_access` rows, TCP / UDP | | 346,467 / 41,525 |
+| Comparisons in the join (≈ events × access rows, same protocol) | | TCP ≈ 3.0 × 10¹¹, UDP ≈ 3.5 × 10⁹ |
+| Matches | | unknown (did not finish) |
+| Join strategy before AQE / after AQE | | `SortMergeJoin` on protocol / same, AQE coalesced to **2** partitions |
+| Total time of `m.count()` | | **did not finish**: killed after ~60 min |
+| Join stage: duration | | stage 225, killed at 56+ min, 1/2 tasks done |
+| Join stage: tasks | | UDP task finished; TCP task ran 55+ min at ~100% of one core |
+| Shuffle read of the join stage | | 3.2 MiB in total (shuffle write 1,199 KiB from the finished task) |
 
 These numbers go into `docs/optimization-notes.md` (created in Step 5) next to the binned
-version's numbers on the **same** data.
+version's numbers on the **same** data. The usable counts are measured before the user and
+group lookups (`_usable_events`, `_usable_rule_access`), so the comparison counts are upper
+bounds; the lookups remove only a few percent.
+
+---
+
+## 6. Results: full year (Option B), 2026-12-15
+
+Run in GitHub Codespaces (2 cores, 8 GB), SMALL profile, bronze loaded for 2025-01-01 to
+2026-01-03.
+
+**What happened.** `m.count()` ran for about an hour without finishing and was killed (the
+"(kill)" link of stage 225 in the Stages tab). The join stage had AQE-coalesced to 2 tasks,
+one per protocol: the UDP task finished, the TCP task was still running.
+
+**Stuck or working?** The UI gives no progress inside a task: a task reads its whole shuffle
+input when it starts (3.2 MiB here), and its output metrics are reported mostly when it ends. So
+the Shuffle Read column never moves. The JVM was checked instead:
+- `top`: one `java` process at ~96% CPU, i.e. one core busy (2 cores = 200%).
+- Thread dump (`jstack <pid>`, twice, 3 s apart): the TCP task was `RUNNABLE` inside
+  `GeneratedIteratorForCodegenStage18` (whole-stage codegen fuses the range join, the membership
+  semi-join and the partial dedup into one loop), with CPU time 3,376 s out of 3,530 s elapsed,
+  growing by ~3 s between the two dumps. A stuck task would be `WAITING`/`BLOCKED` with
+  constant CPU time.
+- GC (`jstat -gcutil <pid>`): 2.4 s of garbage collection in total, memory not full. No memory
+  pressure: the time was pure comparisons.
+
+**Why the estimate was wrong (10–20 min estimated, more than 1 h measured).**
+1. **`rule_access` is ~10× larger than assumed:** 387,992 rows (about 34 per rule), not
+   20–40k. Resolution states accumulate over a year, and each state can hold several ranges.
+   (The plan's rough estimate of ~30 rows per rule at FULL scale was closer.)
+2. **The skew is between unequal protocols:** about 90% TCP, so the TCP partition holds ~99%
+   of the comparisons (3.0 × 10¹¹ vs 3.5 × 10⁹ for UDP), and only one core works.
+3. Rate: the TCP task did not finish 3.0 × 10¹¹ pairs in 3,376 s of CPU, so a pair cost on
+   average **more than ~11 ns**. The estimate assumed 20–50 ns but far fewer pairs.
+
+**Lessons.**
+- Measure the inputs **before** estimating a join: `groupBy(<join key>).count()` on both sides
+  gives the comparison count of an equi-join on that key in a minute.
+- A join keyed on a column with 2 values has at most 2 busy tasks, and with unequal values,
+  effectively 1.
+- "Is it stuck?": CPU time in `top` or a thread dump, not the Spark UI's shuffle metrics.
+- Shuffle size says nothing about the cost of a join: 3.2 MiB of input became an hour of CPU.
+
+**Next:** Option A (one month) for a "before" number that finishes, then Step 3 (binning).
