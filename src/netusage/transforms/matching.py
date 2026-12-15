@@ -1,0 +1,172 @@
+"""Matching: which rules could have allowed each traffic event.
+
+Logs do not say which rule allowed a connection, so an event counts for EVERY rule that could
+have allowed it. A rule could have allowed an event when (architecture.md §3, "Matching join
+path", steps 1-5):
+
+- the event's user is an active user (step 1) who is a member of the rule's AD group (steps 2-4),
+- the protocols are equal,
+- the destination IP is inside the rule's IP range and the destination port inside its port range,
+- the event's instant is inside the resolution state's period ``[first_seen, last_seen)`` (step 5).
+
+This is the NAIVE version: one join whose only equality key is the protocol; everything else is
+a range condition. It is the correct reference that a faster (binned) version must reproduce,
+and it is expected to be slow at scale. Read its plan with ``.explain("formatted")``.
+"""
+
+from pyspark.sql import Column, DataFrame
+from pyspark.sql import functions as F
+
+# Output columns of rule_matches, in order: one row per (event, rule).
+MATCH_COLUMNS = [
+    "event_id",
+    "event_ts",
+    "event_date",
+    "user_sys_id",
+    "rule_sys_id",
+    "app_sys_id",
+    "protocol",
+    "destination_ip",
+    "destination_port",
+]
+
+
+def _usable_events(events: DataFrame) -> DataFrame:
+    """Silver ``traffic_events`` rows that can match a rule, narrowed to the columns used.
+
+    Silver flags bad rows instead of dropping them; matching is where they are excluded.
+    Rows with a null IP, port, protocol or timestamp need no filter of their own: a comparison
+    with null is never true, so they cannot satisfy the join condition. A null ``event_id``
+    is excluded explicitly because the output is deduplicated on it.
+    """
+    usable = ~F.col("is_corrupt") & ~F.col("is_unknown_user") & F.col("event_id").isNotNull()
+    return events.where(usable).select(
+        "event_id",
+        "event_ts",
+        "event_date",
+        "user_email",
+        "destination_ip",
+        "destination_port",
+        "protocol",
+    )
+
+
+def _usable_rule_access(access: DataFrame) -> DataFrame:
+    """Silver ``rule_access`` rows that can grant access, narrowed to the columns used.
+
+    ``rule_access`` carries its validity flags uncombined; this is the one place that decides
+    which rows are usable. ``protocol`` is renamed to ``rule_protocol`` so both sides of the
+    range join have distinct column names and the condition reads without aliases.
+    """
+    usable = (
+        F.col("has_resolution")
+        & F.col("port_spec_valid")
+        & F.col("ip_range_valid")
+        & F.col("period_valid")
+        & ~F.col("is_corrupt")
+    )
+    return access.where(usable).select(
+        "rule_sys_id",
+        "app_sys_id",
+        "ad_group_name",
+        "ad_group_domain",
+        F.col("protocol").alias("rule_protocol"),
+        "ip_start",
+        "ip_end",
+        "port_start",
+        "port_end",
+        "first_seen",
+        "last_seen",
+    )
+
+
+def grants_event() -> Column:
+    """The range-join condition: this rule_access row covers this event.
+
+    Ranges are inclusive at both ends (``between``): a rule ``"80-90"`` allows port 90, and an
+    IP range's ``ip_end`` is its last address. The resolution period is half-open: the event
+    must be at or after ``first_seen`` and strictly before ``last_seen`` (NULL = still current),
+    so an event at the exact instant of a change matches exactly one state.
+
+    Exposed (not private) so the binned version can reuse the exact same predicate.
+    """
+    return (
+        (F.col("protocol") == F.col("rule_protocol"))
+        & F.col("destination_ip").between(F.col("ip_start"), F.col("ip_end"))
+        & F.col("destination_port").between(F.col("port_start"), F.col("port_end"))
+        & (F.col("event_ts") >= F.col("first_seen"))
+        & (F.col("last_seen").isNull() | (F.col("event_ts") < F.col("last_seen")))
+    )
+
+
+def match_rules(
+    events: DataFrame,
+    access: DataFrame,
+    members: DataFrame,
+    users: DataFrame,
+    groups: DataFrame,
+) -> DataFrame:
+    """Build ``rule_matches``: one row per (event, rule that could have allowed it).
+
+    Inputs (all silver):
+    - ``events``: ``traffic_events`` (ALLOW only, deduplicated, flagged).
+    - ``access``: ``rule_access`` (one row per rule, resolution state and IP range).
+    - ``members``: ``group_members`` (user memberships, flagged).
+    - ``users``: ``users``, ACTIVE users only. Joining on it drops events from disabled users:
+      gold counts active users on both sides of metric 3.
+
+      Known limitation: silver ``users`` is the LATEST snapshot, so "active" means active at
+      the time of the run, not at the time of the event. A user active in January and disabled
+      in March loses their January matches when January is re-run after March (backfill, late
+      events). So re-running a past date can change its result if users changed status in
+      between. Accepted for now (the fix is user status over time, SCD2, parked in
+      docs/later.md); Session 5's "re-runs change nothing" check holds only for unchanged inputs.
+    - ``groups``: ``ad_groups``, used to turn a rule's group (name, domain) into a ``group_id``.
+
+    Steps, in order:
+    1. Event email -> ``user_sys_id`` (inner join on active users).
+    2. Rule group (name, domain) -> ``group_id`` (inner join on groups).
+    3. The range join: every (event, rule_access row) pair that satisfies ``grants_event``.
+    4. Keep pairs whose user is a member of the rule's group (left semi join).
+    5. One row per (event, rule).
+    """
+    # Step 1. Email is normalized on both sides by silver (normalize_email), so a plain equality
+    # works. Emails are unique among users (checked by validation.py), so no fan-out.
+    active_users = users.where(~F.col("is_corrupt")).select(
+        F.col("email").alias("user_email"),
+        F.col("sys_id").alias("user_sys_id"),
+    )
+    event_users = _usable_events(events).join(active_users, "user_email")
+
+    # Step 2. Group names are only unique within a domain, so the key is the pair.
+    group_ids = groups.where(~F.col("is_corrupt")).select(
+        "group_id",
+        F.col("name").alias("ad_group_name"),
+        F.col("domain").alias("ad_group_domain"),
+    )
+    rule_groups = _usable_rule_access(access).join(group_ids, ["ad_group_name", "ad_group_domain"])
+
+    # Step 3. The naive range join. Its only equality is the protocol (2 values: TCP, UDP), so
+    # Spark builds a hash join keyed on protocol, and the ranges are checked pair by pair after it:
+    # - SortMergeJoin (what runs on TINY): both sides are shuffled by protocol, so every event of
+    #   one protocol lands in the same task: 2 tasks do nearly all the work (skew).
+    # - BroadcastHashJoin (if the rule side is small enough): every task gets all the rules, so
+    #   the work is spread evenly and the skew is gone, but each event is still compared with
+    #   every rule of its protocol.
+    # (A BroadcastNestedLoopJoin only appears when there is NO equality at all.) Either way it
+    # compares close to events x rule_access rows / 2. This is the slow step; binning cuts the
+    # number of comparisons.
+    candidates = event_users.join(rule_groups, grants_event())
+
+    # Step 4. Membership. left_semi keeps the candidate rows that have a match and adds no
+    # columns, so a user listed twice in a group cannot multiply rows. Orphans are skipped.
+    user_groups = members.where(~F.col("is_corrupt") & ~F.col("is_orphan")).select(
+        F.col("member_id").alias("user_sys_id"),
+        "group_id",
+    )
+    matched = candidates.join(user_groups, ["user_sys_id", "group_id"], "left_semi")
+
+    # Step 5. A state may hold several IP ranges, and the event can fall in more than one of
+    # them, giving the same (event, rule) twice. The copies differ only in the IP range columns,
+    # which are not selected, so they are identical here and it does not matter which one stays.
+    return matched.select(*MATCH_COLUMNS).dropDuplicates(["event_id", "rule_sys_id"])
