@@ -151,23 +151,27 @@ fewer comparisons, and many more join keys to spread the work.
 
 | What | Option A (1 month) | Option B (full year) |
 |---|---|---|
-| Bronze `traffic_logs` rows / days | | 1,004,969 / 368 |
-| Silver events (`events.count()`) | | 949,861 |
-| Usable events, TCP / UDP | | 863,484 / 83,943 |
-| `rule_access` rows | | 387,992 (11,416 silver rules: ~34 rows per rule) |
-| Usable `rule_access` rows, TCP / UDP | | 346,467 / 41,525 |
-| Comparisons in the join (≈ events × access rows, same protocol) | | TCP ≈ 3.0 × 10¹¹, UDP ≈ 3.5 × 10⁹ |
-| Matches | | unknown (did not finish) |
-| Join strategy before AQE / after AQE | | `SortMergeJoin` on protocol / same, AQE coalesced to **2** partitions |
-| Total time of `m.count()` | | **did not finish**: killed after ~60 min |
-| Join stage: duration | | stage 225, killed at 56+ min, 1/2 tasks done |
-| Join stage: tasks | | UDP task finished; TCP task ran 55+ min at ~100% of one core |
-| Shuffle read of the join stage | | 3.2 MiB in total (shuffle write 1,199 KiB from the finished task) |
+| What | Option A (1 month) | Option B (full year) |
+|---|---|---|
+| Bronze `traffic_logs` rows / days | not measured / 31 | 1,004,969 / 368 |
+| Silver events (`events.count()`) | not measured | 949,861 |
+| Usable events, TCP / UDP | 70,884 / 6,949 (entering the join, after the user lookups) | 863,484 / 83,943 (before the user lookups) |
+| `rule_access` rows | 387,992 (unchanged: the resolution snapshot holds the whole year) | 387,992 (11,416 silver rules: ~34 rows per rule) |
+| Usable `rule_access` rows, TCP / UDP | 346,467 / 41,525 (all of them reach the join) | 346,467 / 41,525 |
+| Comparisons in the join (≈ events × access rows, same protocol) | TCP ≈ 2.46 × 10¹⁰, UDP ≈ 2.9 × 10⁸ | TCP ≈ 3.0 × 10¹¹, UDP ≈ 3.5 × 10⁹ |
+| Candidate pairs (join output) | 88,374 | unknown |
+| Matches | **79,486** (after membership semi-join and dedup) | unknown (did not finish) |
+| Join strategy before AQE / after AQE | `SortMergeJoin` on protocol / same, AQE coalesced to **2** partitions | same |
+| Total time of `m.count()` | **585.6 s (9.8 min)** | **did not finish**: killed after ~60 min |
+| Join stage: duration | stage 225: 571 s (97.5% of the query) | stage 225, killed at 56+ min, 1/2 tasks done |
+| Join stage: tasks | TCP **551 s** (CPU 535 s, GC 0.2 s) / UDP **20.5 s** | UDP task finished; TCP task ran 55+ min at ~100% of one core |
+| Join stage: shuffle read | 10.4 MB, 465,825 records (TCP task 417,351 / UDP task 48,474) | the UI showed 3.2 MiB, but only for the **finished** UDP task: a running task's metrics are not counted yet |
+| Spill (memory / disk) | 0 / 0 | not recorded |
 
-These numbers go into `docs/optimization-notes.md` (created in Step 5) next to the binned
-version's numbers on the **same** data. The usable counts are measured before the user and
-group lookups (`_usable_events`, `_usable_rule_access`), so the comparison counts are upper
-bounds; the lookups remove only a few percent.
+These numbers go into `docs/optimization-notes.md` next to the binned version's numbers on the
+**same** data. The full-year usable counts are measured before the user and group lookups
+(`_usable_events`, `_usable_rule_access`), so its comparison counts are upper bounds; in the
+one-month run the lookups removed about 4% of the events and none of the `rule_access` rows.
 
 ---
 
@@ -207,6 +211,48 @@ the Shuffle Read column never moves. The JVM was checked instead:
 - A join keyed on a column with 2 values has at most 2 busy tasks, and with unequal values,
   effectively 1.
 - "Is it stuck?": CPU time in `top` or a thread dump, not the Spark UI's shuffle metrics.
-- Shuffle size says nothing about the cost of a join: 3.2 MiB of input became an hour of CPU.
+- Shuffle size says nothing about the cost of a join: about 10 MB of input per month became
+  minutes to hours of CPU.
+- The Stages tab adds up a stage's metrics from **finished** tasks only, so a running stage's
+  shuffle read can be far below its real input.
 
-**Next:** Option A (one month) for a "before" number that finishes, then Step 3 (binning).
+---
+
+## 7. Results: one month (Option A), 2026-12-15
+
+Same machine and SMALL landing data; bronze reloaded from empty for 2025-01-01 to 2025-01-31.
+Numbers read from the Spark UI's REST API (`http://localhost:4040/api/v1/applications/<app-id>/`,
+endpoints `stages/225/0/taskList` and `sql?details=true`) while the session was still open.
+
+**It finished: 585.6 s (9.8 min), 79,486 matches.** The estimate made before the run was
+"at least 5 min, probably 5–15 min".
+
+**Cost per comparison: about 22 ns.** The TCP task spent 535 s of CPU on
+70,884 × 346,467 ≈ 2.46 × 10¹⁰ pairs. (The UDP task's ~52 ns per pair is mostly fixed overhead
+of a short task.)
+
+**Full year, re-estimated with that cost:** ~2.9 × 10¹¹ TCP pairs × 22 ns ≈ 6,400 s, about
+**1 h 45 min**. The run killed at 56 min was roughly halfway. Still an extrapolation, but from a
+measured cost.
+
+**Findings.**
+1. **Almost every comparison is wasted:** 2.46 × 10¹⁰ comparisons gave 88,374 candidate pairs,
+   one useful pair per ~280,000 comparisons. An event to `10.0.3.7` only needs the rules whose
+   range includes `10.0.3.x`; binning (Step 3) compares exactly those.
+2. **Time is not used either:** the one-month bronze run still loads the whole year of
+   resolution states, so ~11/12 of the comparisons are against states that cannot be valid in
+   January. The period condition rejects them only after the comparison.
+3. **Skew, measured:** TCP task 551 s vs UDP task 20.5 s (27×). One of the two cores was idle for
+   ~9 minutes.
+4. **The membership semi-join is not the problem:** it removes ~10% of the candidates
+   (88,374 → 79,486). Moving it before the range join (plan Step 4) cannot save much; the cost is
+   in the comparisons.
+5. **97.5% of the query is the join stage** (571 of 585.6 s). Building silver, the lookups and
+   the dedup take about 15 s together.
+6. **Watch at FULL scale:** all 1,986,735 memberships are broadcast; the UI reports 320 MiB for
+   that broadcast. Fine at SMALL, but ~10× more memberships at FULL would make it several GB.
+   Parked in `docs/later.md`.
+
+Summary and the binned comparison: `docs/optimization-notes.md`.
+
+**Next:** Step 3, binning: add the IP's /24 bucket to the join key on both sides.
