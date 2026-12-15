@@ -218,7 +218,7 @@ def match_rules(
     2. Rule group (name, domain) -> ``group_id`` (inner join on groups).
     3. The range join: every (event, rule_access row) pair that satisfies ``grants_event``,
        naive or binned.
-    4. Keep pairs whose user is a member of the rule's group (left semi join).
+    4. Keep pairs whose user is a member of the rule's group (left semi join, never broadcast).
     5. One row per (event, rule).
     """
     if strategy not in STRATEGIES:
@@ -248,11 +248,20 @@ def match_rules(
 
     # Step 4. Membership. left_semi keeps the candidate rows that have a match and adds no
     # columns, so a user listed twice in a group cannot multiply rows. Orphans are skipped.
+    #
+    # Never broadcast the memberships: Spark would pick a broadcast join here (the table looks
+    # small after the filters), but it is every user membership: ~2M rows at SMALL (320 MiB as a
+    # broadcast, with several copies in memory while it is built), ~20M at FULL. On the full year
+    # at SMALL that broadcast ran a 2-core / 8 GB Codespace out of memory. The "shuffle_merge"
+    # hint makes it a sort-merge join: both sides are shuffled by (user, group) and the work and
+    # memory are spread over tasks, with spill to disk if needed. Small lookups keep broadcasting.
     user_groups = members.where(~F.col("is_corrupt") & ~F.col("is_orphan")).select(
         F.col("member_id").alias("user_sys_id"),
         "group_id",
     )
-    matched = candidates.join(user_groups, ["user_sys_id", "group_id"], "left_semi")
+    matched = candidates.join(
+        user_groups.hint("shuffle_merge"), ["user_sys_id", "group_id"], "left_semi"
+    )
 
     # Step 5. A state may hold several IP ranges, and the event can fall in more than one of
     # them, giving the same (event, rule) twice. The copies differ only in the IP range columns,

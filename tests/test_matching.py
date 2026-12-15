@@ -5,6 +5,7 @@ columns ``match_rules`` reads. The defaults form ONE event that matches ONE rule
 changes one thing and checks whether the match survives.
 """
 
+import re
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
@@ -393,6 +394,20 @@ def test_match_binned_result_does_not_depend_on_the_bucket_size(spark, bits):
     result = _match(spark, "binned", events=CROSSING_EVENTS, access=[CROSSING], bits=bits)
 
     assert _pairs(result) == CROSSING_MATCHES
+
+
+def test_match_membership_join_is_never_broadcast(match):
+    """2M+ memberships must go through a shuffle join, not a broadcast (memory, see match_rules
+    step 4). Tiny inputs would normally be broadcast, so this checks the hint is honored, also in
+    the plan AQE settles on at run time."""
+    result = match()
+    result.collect()  # run it: the executed plan is AQE's final plan
+    plan = result._jdf.queryExecution().executedPlan().toString()
+
+    # AQE's plan text holds the final AND the initial plan: the join appears in both.
+    membership_joins = re.findall(r"(\w+Join) \[user_sys_id#\d+, group_id#\d+\]", plan)
+    assert membership_joins
+    assert set(membership_joins) == {"SortMergeJoin"}
 
 
 def test_match_rejects_an_unknown_strategy(spark):
