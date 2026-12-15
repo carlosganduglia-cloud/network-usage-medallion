@@ -9,7 +9,12 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
-from netusage.transforms.matching import MATCH_COLUMNS, match_rules
+from netusage.transforms.matching import (
+    MATCH_COLUMNS,
+    ip_bucket,
+    ip_range_buckets,
+    match_rules,
+)
 
 # Timezone-aware datetimes: createDataFrame would read naive ones in the machine's local zone.
 JAN_1 = datetime(2025, 1, 1, tzinfo=UTC)
@@ -341,3 +346,70 @@ def test_match_flagged_lookup_rows_are_excluded(spark, inputs):
 def test_match_null_event_values_match_nothing_and_do_not_throw(spark, event):
     """Silver turns unparseable values into null; a comparison with null is never true."""
     assert _match(spark, events=[event]).count() == 0
+
+
+# --- Bucket expressions for the binned join --------------------------------------------------
+
+
+def _ip(a, b, c, d):
+    """Dotted IPv4 to the integer silver stores (same as ip_to_long)."""
+    return ((a * 256 + b) * 256 + c) * 256 + d
+
+
+def _bucket_of(spark, ip, bits=8):
+    df = spark.createDataFrame([(ip,)], "ip long")
+    return df.select(ip_bucket("ip", bits).alias("b")).first().b
+
+
+def _buckets_of(spark, start, end, bits=8):
+    df = spark.createDataFrame([(start, end)], "ip_start long, ip_end long")
+    return df.select(ip_range_buckets("ip_start", "ip_end", bits).alias("b")).first().b
+
+
+def test_ip_bucket_groups_a_24_block(spark):
+    """10.0.3.0 to 10.0.3.255 share one bucket; 10.0.4.0 starts the next one."""
+    first, last, next_block = _ip(10, 0, 3, 0), _ip(10, 0, 3, 255), _ip(10, 0, 4, 0)
+
+    assert _bucket_of(spark, first) == _bucket_of(spark, last) == first // 256
+    assert _bucket_of(spark, next_block) == first // 256 + 1
+
+
+def test_ip_bucket_bits_set_the_block_size(spark):
+    """bits=4: blocks of 16 addresses, so .15 and .16 fall in different buckets."""
+    assert _bucket_of(spark, _ip(10, 0, 3, 15), bits=4) == _ip(10, 0, 3, 0) // 16
+    assert _bucket_of(spark, _ip(10, 0, 3, 16), bits=4) == _ip(10, 0, 3, 0) // 16 + 1
+
+
+def test_ip_bucket_of_null_is_null(spark):
+    assert _bucket_of(spark, None) is None
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "buckets"),
+    [
+        # One address, and a whole /24: one bucket.
+        (_ip(10, 0, 3, 7), _ip(10, 0, 3, 7), 1),
+        (_ip(10, 0, 3, 0), _ip(10, 0, 3, 255), 1),
+        # Crossing one block boundary by a few addresses: two buckets.
+        (_ip(10, 0, 3, 128), _ip(10, 0, 4, 10), 2),
+        # A /16: 256 blocks of /24.
+        (_ip(10, 0, 0, 0), _ip(10, 0, 255, 255), 256),
+    ],
+)
+def test_ip_range_buckets_lists_every_block_touched(spark, start, end, buckets):
+    result = _buckets_of(spark, start, end)
+
+    assert result == list(range(start // 256, start // 256 + buckets))
+
+
+def test_ip_range_buckets_contains_the_bucket_of_every_ip_in_range(spark):
+    """The property that makes binning lose no match, checked at the edges of a 2-block range."""
+    start, end = _ip(10, 0, 3, 128), _ip(10, 0, 4, 10)
+    buckets = _buckets_of(spark, start, end)
+
+    for ip in (start, _ip(10, 0, 3, 255), _ip(10, 0, 4, 0), end):
+        assert _bucket_of(spark, ip) in buckets
+
+
+def test_ip_range_buckets_with_a_null_bound_is_null(spark):
+    assert _buckets_of(spark, None, _ip(10, 0, 3, 7)) is None

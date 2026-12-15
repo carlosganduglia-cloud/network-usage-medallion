@@ -17,6 +17,8 @@ and it is expected to be slow at scale. Read its plan with ``.explain("formatted
 from pyspark.sql import Column, DataFrame
 from pyspark.sql import functions as F
 
+from netusage import config as C
+
 # Output columns of rule_matches, in order: one row per (event, rule).
 MATCH_COLUMNS = [
     "event_id",
@@ -78,6 +80,35 @@ def _usable_rule_access(access: DataFrame) -> DataFrame:
         "first_seen",
         "last_seen",
     )
+
+
+def ip_bucket(ip: Column | str, bits: int = C.MATCH_IP_BUCKET_BITS) -> Column:
+    """The bucket (block of ``2**bits`` addresses) an IP belongs to: ``ip >> bits``.
+
+    With ``bits = 8``, a bucket is a /24 block: 10.0.3.0 to 10.0.3.255 all give the same
+    bucket, and 10.0.4.0 starts the next one. Shifting right is integer division by ``2**bits``,
+    so it keeps the order of IPs (a <= b implies bucket(a) <= bucket(b)): the reason the binned
+    join loses no match. Null in, null out (cannot throw under ANSI mode).
+    """
+    ip = F.col(ip) if isinstance(ip, str) else ip
+    return F.shiftright(ip, bits)
+
+
+def ip_range_buckets(
+    ip_start: Column | str, ip_end: Column | str, bits: int = C.MATCH_IP_BUCKET_BITS
+) -> Column:
+    """Every bucket an IP range touches, as an array: ``[bucket(ip_start), ..., bucket(ip_end)]``.
+
+    A range inside one /24 gives one bucket; a range crossing a block boundary gives one bucket
+    per block it touches (10.0.3.128 to 10.0.4.10 -> two buckets). The caller explodes the array
+    into one row per bucket (``F.explode``), so the expression stays composable in a ``select``.
+
+    Expects a valid range (``ip_start <= ip_end``, both non-null: ``ip_range_valid`` in silver).
+    A null bound gives a null array, which ``explode`` turns into NO row. The array has one
+    element per bucket, so a very wide range makes a very large array (a /8 is 65,536 buckets of
+    /24); generated ranges are at most 256 addresses.
+    """
+    return F.sequence(ip_bucket(ip_start, bits), ip_bucket(ip_end, bits))
 
 
 def grants_event() -> Column:
