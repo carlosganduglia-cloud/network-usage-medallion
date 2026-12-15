@@ -167,3 +167,102 @@ FROM e JOIN r USING (protocol, b)""")
 4. TINY integration test: naive and binned give identical rows.
 5. Run on SMALL, one month and full year, with the Spark UI open; record the "after" numbers in
    `docs/optimization-notes.md` next to the naive ones (same data, same machine).
+
+---
+
+## 8. Measure it: binned on SMALL, one month and full year
+
+Same data, same machine and same Python session as the naive run
+(`docs/exercises/matching-step2-naive.md`), so the numbers can go side by side in
+`docs/optimization-notes.md`. **Run on Linux** (Codespaces or WSL).
+
+### Expected (estimated before the run)
+
+At ~22 ns per comparison (measured on the naive run), the comparisons themselves take about
+2 s for one month (~9.5 × 10⁷) and roughly 25 s for the full year (~12× the events). The rest
+of the query (silver, lookups, shuffles, dedup) took ~15 s in the naive one-month run, so:
+**one month ~20–60 s, full year ~1–3 min.** An estimate: the shuffle by `(bucket, protocol)` and
+the explode are new costs that were not measured yet.
+
+### Data
+
+```bash
+ls data/bronze/   # the 8 bronze tables must exist
+```
+
+Check which days bronze holds (in the session below): `read("traffic_logs").selectExpr("min(batch_date)",
+"max(batch_date)", "count(*)").show()`. January: 2025-01-01 to 2025-01-31, 85,062 rows.
+
+```bash
+# Only if data/landing is not SMALL (12,000 rules): regenerate it (~1 min)
+uv run python -m netusage.generator --profile small
+
+# One month (A)
+rm -rf data/bronze
+uv run python -m netusage.jobs.bronze --start 2025-01-01 --end 2025-01-31
+
+# Full year (B), after A
+rm -rf data/bronze
+uv run python -m netusage.jobs.bronze --start 2025-01-01 --end 2026-01-03
+```
+
+### Run
+
+```bash
+uv run python
+```
+
+```python
+import time
+from netusage import config as C, io
+from netusage.session import local_spark
+from netusage.transforms import silver as S
+from netusage.transforms.matching import match_rules
+
+spark = local_spark("step3-binned")
+sc = spark.sparkContext
+print(sc.uiWebUrl)  # Ports tab -> 4040 -> globe icon
+
+read = lambda name: io.read_delta(spark, io.table_target(C.LOCAL_BRONZE_PATH, name))
+all_users = S.latest_snapshot(read("users"))
+groups = S.ad_groups(read("ad_group"))
+access = S.rule_access(
+    S.vpn_rules(read("vpn_rules")), S.resolution_states(read("resource_resolution"))
+)
+events = S.traffic_events(read("traffic_logs"), all_users)
+members = S.group_members(read("ad_group_membership"), groups, all_users)
+
+m = match_rules(events, access, members, S.users(read("users")), groups, strategy="binned")
+m.explain("formatted")
+
+sc.setJobDescription("step3: binned match_rules")
+t = time.time()
+n = m.count()
+print("matches", n, "seconds", round(time.time() - t, 1))
+```
+
+For the full year, keep the session open afterwards: the naive full year never finished, so a
+binned count is the first full-year number of matches.
+
+### What to look for in the UI
+
+- **SQL tab** → `step3: binned match_rules`: the join is
+  `SortMergeJoin [ip_bucket, protocol], [rule_ip_bucket, rule_protocol]` (or a broadcast). Find
+  the `Generate explode(...)` node on the rule side: rows in = rows out with /24 buckets.
+  Rows out of the join (candidates) must be the same as in the naive run for January: 88,374.
+- **Stages tab** → the join stage: how many tasks now (16 shuffle partitions, perhaps fewer
+  after AQE), and task min / median / max. The busiest /24 block (6,489 rule rows) may make one
+  task slower than the rest. Did AQE split anything (`AQEShuffleRead` "skewed" in the plan)?
+- **Matches:** January must be **79,486**, the naive result. Any other number is a bug.
+
+### Results
+
+| What | One month (Jan 2025) | Full year (2025) |
+|---|---|---|
+| Matches | | |
+| Candidate pairs (join output) | | |
+| Join strategy (after AQE), partitions | | |
+| Total time of `m.count()` | | |
+| Join stage: duration, number of tasks | | |
+| Join stage: task min / median / max | | |
+| Naive time on the same data | 585.6 s | did not finish (~1 h 45 min estimated) |
