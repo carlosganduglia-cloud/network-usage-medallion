@@ -249,10 +249,19 @@ flowchart LR
   memberships, users and groups that are not corrupt (memberships not orphan). Only active
   users (silver `users`) can match. The range predicate is `grants_event()`, shared with any
   faster version so both answer the same question.
-  **Naive version (built):** its only equality key is `protocol`, so the plan is a
-  `SortMergeJoin` on `protocol` with the IP, port and period ranges as a post-join condition
-  checked pair by pair. Two protocol values ⇒ two hot partitions comparing nearly every event
-  with every `rule_access` row. **TBD:** binning, and measurements of both.
+  **Two strategies, same rows** (`match_rules(strategy=...)`):
+  - `naive`, the reference: its only equality key is `protocol`, so the plan is a
+    `SortMergeJoin` on `protocol` with the IP, port and period ranges as a post-join condition
+    checked pair by pair. Two protocol values ⇒ two hot partitions comparing nearly every event
+    with every `rule_access` row.
+  - `binned`, the default: the IP's bucket (`ip >> MATCH_IP_BUCKET_BITS`, /24 blocks) is a
+    second equality key. Events get one bucket; each rule range is exploded into every bucket
+    it touches; `grants_event()` still checks the full ranges. On SMALL: one month 585.6 s →
+    54.7 s, full year did not finish in ~1 h → 96.7 s, identical matches.
+  The membership semi-join is **never broadcast** (`shuffle_merge` hint): it is every user
+  membership (~2M rows at SMALL, ~20M at FULL), and broadcasting it ran a local run out of
+  memory. Measurements and design: `docs/optimization-notes.md`,
+  `docs/exercises/matching-step3-binning.md`.
 - **Gold:** the six metrics; recomputed only for dates touched by a batch. Metric 3 counts active
   users on both sides of the comparison. Metric 6 buckets resolution-state changes by UTC date
   into windows `[d - UNSTABLE_WINDOW_DAYS + 1, d]`.
@@ -320,7 +329,12 @@ flowchart LR
   matching event and each test changes one thing: inclusive port/IP edges, the half-open period
   (at `first_seen` matches, at `last_seen` does not), point-in-time state choice, every rule
   that could allow an event counts, dedup per `(event, rule)`, group by name and domain, each
-  exclusion flag, and null event values matching nothing without throwing.
+  exclusion flag, and null event values matching nothing without throwing. Every one runs
+  against both strategies; extra cases cover a range crossing a bucket boundary, bucket sizes
+  from 0 to 16 bits, and the membership join being a sort-merge join in AQE's final plan. The
+  bucket expressions (`ip_bucket`, `ip_range_buckets`) have their own tests.
+- Matching on generated data (`tests/test_silver_integration.py`): on the TINY silver tables,
+  naive and binned return identical rows (`exceptAll` both ways), one per `(event, rule)`.
 - Pipeline checks: late-event placement. **TBD:** where these live.
 
 ## 9. Decisions
@@ -372,6 +386,11 @@ Until that directory exists, decisions are recorded inline here:
 - **Matching excludes flagged rows** (corrupt, unknown user, orphan, invalid port/IP/period,
   no resolution) and matches active users only; it starts with a naive range join kept as the
   reference for the binned version. See §4.
+- **Binned range join is the default; naive stays as the reference.** Bucket size
+  `MATCH_IP_BUCKET_BITS = 8` (/24): every generated range fits in one block, so nothing is
+  exploded, and it already removes ~99.6% of the comparisons. Tests run both strategies. See §4.
+- **The membership semi-join is never broadcast** (`shuffle_merge` hint): slower on small data,
+  but memory no longer grows with the number of memberships. See §4.
 - **"Active" means active at run time, not at event time** (known limitation). Matching uses
   the latest `users` snapshot, so a user disabled after an event loses that event's matches
   when its date is re-run (backfill, late events). Re-running a date is therefore a no-op only

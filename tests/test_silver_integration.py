@@ -8,6 +8,9 @@ silver tables in the order the silver job will, so they catch what one table can
 - the join keys between silver tables: same names' meaning and same types (the matching join
   in Session 4 relies on them),
 - foreign keys along the join path, and determinism of a rebuild.
+
+The last section runs matching on the same silver tables: the naive and binned range joins must
+return identical rows on real generated data.
 """
 
 from datetime import UTC, datetime, timedelta
@@ -18,6 +21,7 @@ from pyspark.sql import functions as F
 from netusage import config as C
 from netusage import io
 from netusage.jobs import bronze as job
+from netusage.transforms.matching import match_rules
 from netusage.transforms.silver import (
     ad_groups,
     apps,
@@ -235,3 +239,37 @@ def test_rebuilding_silver_gives_identical_tables(spark, bronze, silver):
         again = rebuilt[name]
         assert table.exceptAll(again).count() == 0, name
         assert again.exceptAll(table).count() == 0, name
+
+
+# --- Matching on generated silver ---------------------------------------------------------------
+
+
+def _matches(silver, strategy):
+    return match_rules(
+        silver["traffic_events"],
+        silver["rule_access"],
+        silver["group_members"],
+        silver["users"],
+        silver["ad_groups"],
+        strategy=strategy,
+    )
+
+
+def test_matching_strategies_give_identical_rows(silver):
+    """The binned join is an optimization: on real generated data it returns exactly the naive
+    rows, compared as multisets in both directions (exceptAll keeps duplicates)."""
+    naive = _matches(silver, "naive").cache()
+    binned = _matches(silver, "binned").cache()
+
+    assert naive.count() > 0  # a comparison of two empty results would prove nothing
+    assert naive.exceptAll(binned).count() == 0
+    assert binned.exceptAll(naive).count() == 0
+
+    naive.unpersist()
+    binned.unpersist()
+
+
+def test_matches_are_unique_per_event_and_rule(silver):
+    matches = _matches(silver, "binned")
+
+    assert matches.count() == matches.select("event_id", "rule_sys_id").distinct().count()

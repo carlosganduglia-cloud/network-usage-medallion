@@ -9,13 +9,23 @@ path", steps 1-5):
 - the destination IP is inside the rule's IP range and the destination port inside its port range,
 - the event's instant is inside the resolution state's period ``[first_seen, last_seen)`` (step 5).
 
-This is the NAIVE version: one join whose only equality key is the protocol; everything else is
-a range condition. It is the correct reference that a faster (binned) version must reproduce,
-and it is expected to be slow at scale. Read its plan with ``.explain("formatted")``.
+The range join (step 3 of ``match_rules``) has two strategies that return the same rows:
+
+- ``naive``: one join whose only equality key is the protocol; everything else is a range
+  condition checked pair by pair. The correct reference, and slow at scale.
+- ``binned`` (default): the IP's bucket (``ip_bucket``) becomes a second equality key, so an
+  event is only compared with the rule rows whose range touches its block of addresses.
+  Design and measurements: docs/exercises/matching-step3-binning.md.
+
+Read either plan with ``.explain("formatted")``.
 """
+
+from typing import Literal
 
 from pyspark.sql import Column, DataFrame
 from pyspark.sql import functions as F
+
+from netusage import config as C
 
 # Output columns of rule_matches, in order: one row per (event, rule).
 MATCH_COLUMNS = [
@@ -80,6 +90,35 @@ def _usable_rule_access(access: DataFrame) -> DataFrame:
     )
 
 
+def ip_bucket(ip: Column | str, bits: int = C.MATCH_IP_BUCKET_BITS) -> Column:
+    """The bucket (block of ``2**bits`` addresses) an IP belongs to: ``ip >> bits``.
+
+    With ``bits = 8``, a bucket is a /24 block: 10.0.3.0 to 10.0.3.255 all give the same
+    bucket, and 10.0.4.0 starts the next one. Shifting right is integer division by ``2**bits``,
+    so it keeps the order of IPs (a <= b implies bucket(a) <= bucket(b)): the reason the binned
+    join loses no match. Null in, null out (cannot throw under ANSI mode).
+    """
+    ip = F.col(ip) if isinstance(ip, str) else ip
+    return F.shiftright(ip, bits)
+
+
+def ip_range_buckets(
+    ip_start: Column | str, ip_end: Column | str, bits: int = C.MATCH_IP_BUCKET_BITS
+) -> Column:
+    """Every bucket an IP range touches, as an array: ``[bucket(ip_start), ..., bucket(ip_end)]``.
+
+    A range inside one /24 gives one bucket; a range crossing a block boundary gives one bucket
+    per block it touches (10.0.3.128 to 10.0.4.10 -> two buckets). The caller explodes the array
+    into one row per bucket (``F.explode``), so the expression stays composable in a ``select``.
+
+    Expects a valid range (``ip_start <= ip_end``, both non-null: ``ip_range_valid`` in silver).
+    A null bound gives a null array, which ``explode`` turns into NO row. The array has one
+    element per bucket, so a very wide range makes a very large array (a /8 is 65,536 buckets of
+    /24); generated ranges are at most 256 addresses.
+    """
+    return F.sequence(ip_bucket(ip_start, bits), ip_bucket(ip_end, bits))
+
+
 def grants_event() -> Column:
     """The range-join condition: this rule_access row covers this event.
 
@@ -99,12 +138,58 @@ def grants_event() -> Column:
     )
 
 
+def _range_join_naive(event_users: DataFrame, rule_groups: DataFrame) -> DataFrame:
+    """Every (event, rule_access row) pair that satisfies ``grants_event``: the naive join.
+
+    Its only equality is the protocol (2 values: TCP, UDP), so Spark builds a hash join keyed on
+    protocol, and the ranges are checked pair by pair after it:
+    - SortMergeJoin (what runs on TINY and SMALL): both sides are shuffled by protocol, so every
+      event of one protocol lands in the same task: 2 tasks do nearly all the work (skew).
+    - BroadcastHashJoin (if the rule side is small enough): every task gets all the rules, so
+      the work is spread evenly and the skew is gone, but each event is still compared with
+      every rule of its protocol.
+    (A BroadcastNestedLoopJoin only appears when there is NO equality at all.) Either way it
+    compares close to events x rule_access rows / 2.
+    """
+    return event_users.join(rule_groups, grants_event())
+
+
+def _range_join_binned(event_users: DataFrame, rule_groups: DataFrame, bits: int) -> DataFrame:
+    """The same pairs as ``_range_join_naive``, with the IP bucket as a second equality key.
+
+    - Event side: one IP, one bucket (``ip_bucket``).
+    - Rule side: one row per bucket its range touches (``explode`` of ``ip_range_buckets``).
+      With /24 buckets and generated ranges (at most a /24, aligned) that is one row per rule
+      row; a range crossing block boundaries is copied once per block.
+
+    The join keys become (protocol, bucket): Spark only pairs an event with the rule rows of its
+    own block, then checks the full ``grants_event`` ranges, so the result is the naive one:
+    - no match lost: an IP inside [ip_start, ip_end] has a bucket inside
+      [bucket(ip_start), bucket(ip_end)], so it meets the rule row in one of its exploded copies;
+    - no false match: the bucket only narrows the candidates, ``grants_event`` still decides;
+    - no new duplicate: an event has one bucket and one rule row's buckets are distinct, so they
+      meet at most once.
+    """
+    events_b = event_users.withColumn("ip_bucket", ip_bucket("destination_ip", bits))
+    rules_b = rule_groups.withColumn(
+        "rule_ip_bucket", F.explode(ip_range_buckets("ip_start", "ip_end", bits))
+    )
+    same_bucket = F.col("ip_bucket") == F.col("rule_ip_bucket")
+    return events_b.join(rules_b, same_bucket & grants_event())
+
+
+Strategy = Literal["naive", "binned"]
+STRATEGIES: tuple[Strategy, ...] = ("naive", "binned")
+
+
 def match_rules(
     events: DataFrame,
     access: DataFrame,
     members: DataFrame,
     users: DataFrame,
     groups: DataFrame,
+    strategy: Strategy = "binned",
+    bits: int = C.MATCH_IP_BUCKET_BITS,
 ) -> DataFrame:
     """Build ``rule_matches``: one row per (event, rule that could have allowed it).
 
@@ -123,13 +208,22 @@ def match_rules(
       docs/later.md); Session 5's "re-runs change nothing" check holds only for unchanged inputs.
     - ``groups``: ``ad_groups``, used to turn a rule's group (name, domain) into a ``group_id``.
 
+    Options:
+    - ``strategy``: how step 3 is computed, ``"binned"`` (default) or ``"naive"`` (the
+      reference). Both return the same rows; only the work differs.
+    - ``bits``: bucket size for ``"binned"`` (``2**bits`` addresses per bucket).
+
     Steps, in order:
     1. Event email -> ``user_sys_id`` (inner join on active users).
     2. Rule group (name, domain) -> ``group_id`` (inner join on groups).
-    3. The range join: every (event, rule_access row) pair that satisfies ``grants_event``.
-    4. Keep pairs whose user is a member of the rule's group (left semi join).
+    3. The range join: every (event, rule_access row) pair that satisfies ``grants_event``,
+       naive or binned.
+    4. Keep pairs whose user is a member of the rule's group (left semi join, never broadcast).
     5. One row per (event, rule).
     """
+    if strategy not in STRATEGIES:
+        raise ValueError(f"strategy must be one of {STRATEGIES}, got {strategy!r}")
+
     # Step 1. Email is normalized on both sides by silver (normalize_email), so a plain equality
     # works. Emails are unique among users (checked by validation.py), so no fan-out.
     active_users = users.where(~F.col("is_corrupt")).select(
@@ -146,25 +240,28 @@ def match_rules(
     )
     rule_groups = _usable_rule_access(access).join(group_ids, ["ad_group_name", "ad_group_domain"])
 
-    # Step 3. The naive range join. Its only equality is the protocol (2 values: TCP, UDP), so
-    # Spark builds a hash join keyed on protocol, and the ranges are checked pair by pair after it:
-    # - SortMergeJoin (what runs on TINY): both sides are shuffled by protocol, so every event of
-    #   one protocol lands in the same task: 2 tasks do nearly all the work (skew).
-    # - BroadcastHashJoin (if the rule side is small enough): every task gets all the rules, so
-    #   the work is spread evenly and the skew is gone, but each event is still compared with
-    #   every rule of its protocol.
-    # (A BroadcastNestedLoopJoin only appears when there is NO equality at all.) Either way it
-    # compares close to events x rule_access rows / 2. This is the slow step; binning cuts the
-    # number of comparisons.
-    candidates = event_users.join(rule_groups, grants_event())
+    # Step 3. The range join, the expensive step (see the two _range_join_* functions).
+    if strategy == "naive":
+        candidates = _range_join_naive(event_users, rule_groups)
+    else:
+        candidates = _range_join_binned(event_users, rule_groups, bits)
 
     # Step 4. Membership. left_semi keeps the candidate rows that have a match and adds no
     # columns, so a user listed twice in a group cannot multiply rows. Orphans are skipped.
+    #
+    # Never broadcast the memberships: Spark would pick a broadcast join here (the table looks
+    # small after the filters), but it is every user membership: ~2M rows at SMALL (320 MiB as a
+    # broadcast, with several copies in memory while it is built), ~20M at FULL. On the full year
+    # at SMALL that broadcast ran a 2-core / 8 GB Codespace out of memory. The "shuffle_merge"
+    # hint makes it a sort-merge join: both sides are shuffled by (user, group) and the work and
+    # memory are spread over tasks, with spill to disk if needed. Small lookups keep broadcasting.
     user_groups = members.where(~F.col("is_corrupt") & ~F.col("is_orphan")).select(
         F.col("member_id").alias("user_sys_id"),
         "group_id",
     )
-    matched = candidates.join(user_groups, ["user_sys_id", "group_id"], "left_semi")
+    matched = candidates.join(
+        user_groups.hint("shuffle_merge"), ["user_sys_id", "group_id"], "left_semi"
+    )
 
     # Step 5. A state may hold several IP ranges, and the event can fall in more than one of
     # them, giving the same (event, rule) twice. The copies differ only in the IP range columns,

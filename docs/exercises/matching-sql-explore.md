@@ -136,7 +136,9 @@ Pick one TCP event:
 ```python
 q("""CREATE OR REPLACE TEMP VIEW one_event AS
      SELECT * FROM usable_events WHERE protocol = 'TCP' ORDER BY event_id LIMIT 1""")
-q("SELECT event_id, event_ts, protocol, ip_str(destination_ip) AS ip, destination_port FROM one_event")
+q(
+    "SELECT event_id, event_ts, protocol, ip_str(destination_ip) AS ip, destination_port FROM one_event"
+)
 ```
 
 ### The funnel: what the naive join does for this one event
@@ -174,14 +176,17 @@ of the month: ~2.5 × 10¹⁰ pairs, which is the ~10 minutes of the Step 2 run.
 ### The rows that survive
 
 ```python
-q("""SELECT a.rule_sys_id, a.app_sys_id, a.state_id,
+q(
+    """SELECT a.rule_sys_id, a.app_sys_id, a.state_id,
             ip_str(a.ip_start) AS ip_start, ip_str(a.ip_end) AS ip_end,
             a.port_start, a.port_end, a.first_seen, a.last_seen, a.ad_group_name
      FROM one_event e JOIN usable_access a
        ON e.protocol = a.protocol
       AND e.destination_ip   BETWEEN a.ip_start   AND a.ip_end
       AND e.destination_port BETWEEN a.port_start AND a.port_end
-     ORDER BY a.rule_sys_id, a.first_seen""", 30)
+     ORDER BY a.rule_sys_id, a.first_seen""",
+    30,
+)
 ```
 
 The time condition is left out on purpose, so you also see the resource's other resolution
@@ -237,7 +242,9 @@ other silver tables too:
 groups = S.ad_groups(read("ad_group"))
 groups.createOrReplaceTempView("ad_groups")
 S.users(read("users")).createOrReplaceTempView("users")  # active users only
-S.group_members(read("ad_group_membership"), groups, all_users).createOrReplaceTempView("group_members")
+S.group_members(read("ad_group_membership"), groups, all_users).createOrReplaceTempView(
+    "group_members"
+)
 ```
 
 Then: event `user_email` → `users.email` → `users.sys_id` = `group_members.member_id`;

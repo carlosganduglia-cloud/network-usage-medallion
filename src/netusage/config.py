@@ -122,6 +122,14 @@ UNSTABLE_WINDOW_DAYS = 3  # ...within this rolling window => resource is "Unstab
 # [d - UNSTABLE_WINDOW_DAYS + 1, d] inclusive. See architecture.md §4.
 
 
+# --- Matching ---------------------------------------------------------------------------------
+# Binned range join: IPs are grouped into buckets of 2**BITS addresses (ip >> BITS), and events
+# and rules are joined on (protocol, bucket) before the range check. 8 = /24 blocks of 256 IPs:
+# every generated range fits in one /24 (SUBNET_PREFIX_LENGTHS), so no rule row is exploded.
+# Measured trade-off: docs/exercises/matching-step3-binning.md §4.
+MATCH_IP_BUCKET_BITS = 8
+
+
 # --- Locations --------------------------------------------------------------------------------
 CATALOG = "netusage"
 SCHEMAS = ("landing", "bronze", "silver", "gold")

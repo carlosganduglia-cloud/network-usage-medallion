@@ -108,6 +108,7 @@ m.explain("formatted")  # plan BEFORE running (AQE may change it at run time)
 
 sc.setJobDescription("step2: naive match_rules")
 import time
+
 t = time.time()
 n = m.count()
 print("matches", n, "seconds", round(time.time() - t, 1))
