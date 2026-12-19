@@ -130,6 +130,16 @@ UNSTABLE_WINDOW_DAYS = 3  # ...within this rolling window => resource is "Unstab
 MATCH_IP_BUCKET_BITS = 8
 
 
+# --- Local Spark ------------------------------------------------------------------------------
+# Java heap of local runs (netusage.session.local_spark; Databricks sizes its own clusters).
+# The JVM uses ~0.4 GB more than its heap, and it must fit in the memory the machine has FREE,
+# not its total: a 2-core / 8 GB Codespace has ~3.3 GB free with VS Code running. With "4g" the
+# heap could grow past that, and the full-year SMALL matching run was killed by the machine (no
+# Spark error, just "stopped SparkContext"). With "2g" the JVM peaked at ~2.4 GB and Spark spills
+# to disk if it needs more. See docs/optimization-notes.md, "Out of memory on the full year".
+# On a machine with more free memory this can be raised.
+LOCAL_DRIVER_MEMORY = "2g"
+
 # --- Locations --------------------------------------------------------------------------------
 CATALOG = "netusage"
 SCHEMAS = ("landing", "bronze", "silver", "gold")
