@@ -15,7 +15,7 @@ Two parts, because the two environments expose different things:
 | | |
 |---|---|
 | Machine | GitHub Codespaces, 2 cores, 8 GB RAM |
-| Spark | PySpark 4.2, local mode (`local[*]`), driver memory 4 GB (`netusage.session.local_spark`); the binned full-year run used 2 GB (see "Out of memory on the full year") |
+| Spark | PySpark 4.2, local mode (`local[*]`), driver memory 4 GB (`netusage.session.local_spark`) for the runs below, except the binned full year (2 GB); since then `C.LOCAL_DRIVER_MEMORY = "2g"` (see "Out of memory on the full year") |
 | Shuffle partitions | 16 (`spark.sql.shuffle.partitions`; Spark's default of 200 is sized for clusters) |
 | AQE | on (Spark default): coalesces small shuffle partitions, may change join strategies at run time |
 | Data | SMALL profile: 1M traffic events over 2025, 12,000 rules, 50,000 AD groups (`config.py`) |
@@ -150,7 +150,9 @@ memory down to 748 MB). The heap can still grow past what the machine has free.
 **Fix 2: a heap that fits the machine.** With `spark.driver.memory = 2g`, the full year completed
 in 96.7 s: JVM at most 2.37 GB, available memory never below 1.16 GB, no spill, ~1.5 s of GC.
 Spark works inside a smaller heap (it would spill to disk if needed) instead of the machine
-running out. `local_spark` still sets 4 GB; making it fit the machine is in `docs/later.md`.
+running out. `local_spark` now uses `C.LOCAL_DRIVER_MEMORY = "2g"`. Checked with it on SMALL,
+full year: generator 106 s (JVM peak 2.5 GB), validation 44/44, bronze 174 s (1.6 GB), binned
+matching 91.7 s and 91.2 s (2.3 GB, at least 2.7 GB left free).
 
 **Lessons.**
 - "Stopped SparkContext" with no Spark error means the JVM was shut down from outside: look at

@@ -41,9 +41,13 @@ def delta_builder(
 
 
 def local_spark(app_name: str = "netusage") -> SparkSession:
-    """All local cores, with the Spark UI on http://localhost:4040 while the job runs."""
+    """All local cores, with the Spark UI on http://localhost:4040 while the job runs.
+
+    In local mode the driver JVM is the whole of Spark, so ``spark.driver.memory`` is Spark's
+    heap: ``C.LOCAL_DRIVER_MEMORY`` (see config.py for why it is not larger).
+    """
     return (
         delta_builder(app_name)
-        .config("spark.driver.memory", "4g")  # only effective because the JVM starts here
+        .config("spark.driver.memory", C.LOCAL_DRIVER_MEMORY)  # only works if the JVM starts here
         .getOrCreate()
     )
